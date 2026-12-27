@@ -22,6 +22,7 @@ from starlette.responses import JSONResponse
 from providers import EXTRACT_FUNCS, ProviderError
 from rotation import Router, SearchAllFailed, parse_keys
 
+
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if raw is None or raw == "":

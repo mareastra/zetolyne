@@ -1,9 +1,7 @@
-import json
-
 import httpx
 import pytest
-
 from conftest import mock_client
+
 from rotation import AUTH_COOLDOWN, Router, SearchAllFailed, parse_keys
 
 

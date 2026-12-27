@@ -1,7 +1,7 @@
 import httpx
 import pytest
-
 from conftest import mock_client
+
 from providers import ProviderError, brave_search, exa_search, tavily_search
 
 

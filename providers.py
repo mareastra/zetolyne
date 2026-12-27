@@ -53,7 +53,7 @@ def _retry_after(resp: httpx.Response, *header_names: str) -> float | None:
             except ValueError:
                 try:
                     dt = _dt.datetime.fromisoformat(first.replace("Z", "+00:00"))
-                    return max(0.0, (dt - _dt.datetime.now(_dt.timezone.utc)).total_seconds())
+                    return max(0.0, (dt - _dt.datetime.now(_dt.UTC)).total_seconds())
                 except ValueError:
                     pass
     return None
