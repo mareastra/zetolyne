@@ -1,0 +1,62 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      # SHA-pinned actions (tag in comment for human/Renovate bumps)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.15"
+      - run: pip install -e ".[dev]"
+      - run: ruff check main.py providers.py rotation.py tests
+      - run: python -m pytest tests -q
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: redhat-actions/podman-login@7719287bc958425c28c9137c5c95a2c13dae854b # v2
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build image (buildah)
+        run: |
+          IMAGE="ghcr.io/${{ github.repository_owner }}/zetolyne"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="sha-$(echo "${{ github.sha }}" | cut -c1-7)"
+          fi
+          buildah bud -t "$IMAGE:$TAG" -f Containerfile .
+          # Smoke-test on PRs only: a broken Containerfile/import must fail CI.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            podman run --rm "$IMAGE:$TAG" python -c "import main, providers, rotation; print('smoke-ok')"
+          fi
+      - name: Push image + latest (buildah)
+        if: github.event_name != 'pull_request'
+        run: |
+          IMAGE="ghcr.io/${{ github.repository_owner }}/zetolyne"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="sha-$(echo "${{ github.sha }}" | cut -c1-7)"
+          fi
+          buildah push "$IMAGE:$TAG"
+          # `latest` tracks main and releases — the tag README/quadlet pull.
+          buildah tag "$IMAGE:$TAG" "$IMAGE:latest"
+          buildah push "$IMAGE:latest"

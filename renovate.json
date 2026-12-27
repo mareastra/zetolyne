@@ -1,0 +1,33 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":semanticCommits"],
+  "enabledManagers": ["pip_requirements", "pep621", "dockerfile", "github-actions"],
+  "branchPrefix": "renovate-ops/",
+  "automerge": false,
+  "pinDigests": false,
+  "separateMajorMinor": true,
+  "prConcurrentLimit": 3,
+  "timezone": "Etc/UTC",
+  "schedule": ["* 16-20 * * *"],
+  "packageRules": [
+    {
+      "matchManagers": ["pip_requirements", "pep621"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "zetolyne python minor and patch updates"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "zetolyne actions minor and patch updates"
+    },
+    {
+      "matchManagers": ["dockerfile"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "zetolyne docker minor and patch updates"
+    },
+    {
+      "matchUpdateTypes": ["major"],
+      "labels": ["major-update"]
+    }
+  ]
+}

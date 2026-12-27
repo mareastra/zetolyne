@@ -1,0 +1,25 @@
+[Unit]
+Description=zetolyne search gateway
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=ghcr.io/mareastra/zetolyne:latest
+ContainerName=zetolyne
+Volume=zetolyne-data:/data
+PublishPort=8080:8080
+Environment=SEARCH_PROVIDERS=tavily,brave,exa
+Environment=CACHE_TTL_SECONDS=600
+Environment=STATE_FILE=/data/state.json
+# Provide keys via podman secrets, e.g.:
+#   podman secret create zetolyne_tavily_api_keys - <<< "$TAVILY_API_KEYS"
+Secret=zetolyne_tavily_api_keys,type=env,target=TAVILY_API_KEYS
+Secret=zetolyne_exa_api_keys,type=env,target=EXA_API_KEYS
+Secret=zetolyne_brave_api_keys,type=env,target=BRAVE_API_KEYS
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

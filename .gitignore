@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime state (never commit runtimes/secrets)
+state.json
+state.json.tmp
+.state-*.tmp
+*.db
+*.sqlite*
+credentials.json
+id_rsa*
+*.log
+.coverage
+htmlcov/
+build/
+dist/
+
+# Secrets / local env — keys arrive via podman secrets / environment only
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

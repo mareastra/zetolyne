@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.git/
+.gitignore
+.containerignore
+.venv/
+.pytest_cache/
+tests/
+README.md
+.github/
+*.md
+*.log
+state.json
+.state-*.tmp
+.env
+.env.*
