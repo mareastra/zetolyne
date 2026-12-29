@@ -1,7 +1,7 @@
 import os
 
-os.environ.setdefault("TAVILY_API_KEYS", "test-tavily-key")
-os.environ.setdefault("EXA_API_KEYS", "test-exa-key")
+os.environ.setdefault("TAVILY_API_KEY", "test-tavily-key")
+os.environ.setdefault("EXA_API_KEY", "test-exa-key")
 os.environ.setdefault("STATE_FILE", "/tmp/zetolyne-test-state.json")
 
 import httpx
@@ -75,4 +75,42 @@ def test_v1_search_rejects_non_dict_body(client):
     r = client.post("/v1/search", json={"query": 123})
     assert r.status_code == 400
     r = client.post("/v1/search", content=b"not json", headers={"Content-Type": "application/json"})
+    assert r.status_code == 400
+
+
+def test_clamp_count_overflow_and_bool():
+    import main as m
+    assert m._clamp_count(float("inf")) == 5  # int(inf) OverflowError, not 500
+    assert m._clamp_count(1e999) == 5
+    assert m._clamp_count(True) == 5  # bool is not a count
+    assert m._clamp_count(False) == 5
+    assert m._clamp_count(3) == 3 and m._clamp_count(999) == 20
+
+
+def test_v1_search_inf_max_results_does_not_500(client):
+    r = client.post("/v1/search", content=b'{"query": "x", "max_results": 1e999}',
+                    headers={"Content-Type": "application/json"})
+    assert r.status_code == 200
+
+
+def test_v1_search_rejects_oversize_query_and_body(client):
+    r = client.post("/v1/search", json={"query": "x" * 5000})
+    assert r.status_code == 400
+    r = client.post("/v1/search", content=b'{"query": "' + b"x" * 70000 + b'"}',
+                    headers={"Content-Type": "application/json",
+                             "Content-Length": str(70000)})
+    assert r.status_code == 400
+    r = client.post("/external-search", json={"query": "x" * 5000})
+    assert r.status_code == 200 and r.json() == []  # contract: [] on error
+
+
+def test_v1_search_rejects_chunked_oversize_body(client):
+    # No Content-Length (chunked): the streaming cap must still reject.
+    def gen():
+        yield b'{"query": "'
+        yield b"x" * 70000
+        yield b'"}'
+
+    r = client.post("/v1/search", content=gen(),
+                    headers={"Content-Type": "application/json"})
     assert r.status_code == 400

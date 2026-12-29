@@ -1,10 +1,11 @@
 """Provider adapters: one async call per provider, error classification.
 
-Kinds: auth | ooc (out of credits) | ratelimit | client (bad request) | server.
+Kinds: auth | forbidden | ooc (out of credits) | ratelimit | client | server.
 Unified search result: {title, url, snippet, published_date, provider}.
 """
 
 import datetime as _dt
+import email.utils
 import math
 
 import httpx
@@ -16,7 +17,7 @@ def _json_dict(resp: httpx.Response) -> dict:
     """Parse a JSON object; malformed/non-object body = upstream server error."""
     try:
         data = resp.json()
-    except ValueError as e:
+    except (ValueError, httpx.DecodingError) as e:
         raise ProviderError("server", "malformed JSON response") from e
     if not isinstance(data, dict):
         raise ProviderError("server", "malformed JSON response")
@@ -40,22 +41,42 @@ def _snippet(text: object) -> str:
     return (text if isinstance(text, str) else "").strip()[:SNIPPET_MAX]
 
 
+def _str_or_none(v: object) -> str | None:
+    return v if isinstance(v, str) else None
+
+
+def _safe_text(resp: httpx.Response) -> str:
+    """Body text for classification; undecodable bodies classify as empty."""
+    try:
+        return resp.text
+    except (httpx.DecodingError, ValueError):
+        return ""
+
+
 def _retry_after(resp: httpx.Response, *header_names: str) -> float | None:
     for name in header_names:
         val = resp.headers.get(name)
-        if val:
-            first = val.split(",")[0].strip()
-            try:
-                v = float(first)
-                if math.isfinite(v):
-                    return v
-                continue
-            except ValueError:
-                try:
-                    dt = _dt.datetime.fromisoformat(first.replace("Z", "+00:00"))
-                    return max(0.0, (dt - _dt.datetime.now(_dt.UTC)).total_seconds())
-                except ValueError:
-                    pass
+        if not val:
+            continue
+        # Numeric delta-seconds first (take first value if comma-joined).
+        first = val.split(",")[0].strip()
+        try:
+            v = float(first)
+            if math.isfinite(v):
+                return v
+            continue
+        except ValueError:
+            pass
+        # HTTP-date form (RFC 9110 IMF-fixdate "Wed, 21 Oct 2026 07:28:00 GMT",
+        # plus obsolete RFC 850 / asctime): parse the FULL value — it contains
+        # a comma after the weekday, so the split above must not apply here.
+        try:
+            dt = email.utils.parsedate_to_datetime(val.strip())
+        except (TypeError, ValueError):
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.UTC)
+        return max(0.0, (dt - _dt.datetime.now(_dt.UTC)).total_seconds())
     return None
 
 
@@ -66,7 +87,7 @@ def _raise_for_status(resp: httpx.Response, *, ooc_statuses=(), ooc_codes=(),
         return
     # Never echo upstream bodies (or any key material) back to callers/logs.
     # Status + short code only; classification uses the body internally.
-    low = resp.text.lower()
+    low = _safe_text(resp).lower()
     kind = "server"
     code = ""
     if s in ooc_statuses or any(c.lower() in low for c in ooc_codes):
@@ -74,8 +95,12 @@ def _raise_for_status(resp: httpx.Response, *, ooc_statuses=(), ooc_codes=(),
         code = next((c for c in ooc_codes if c.lower() in low), "")
     elif s == 429:
         kind = "ratelimit"
-    elif s in (401, 403):
+    elif s == 401:
         kind = "auth"
+    elif s == 403:
+        # Often a transient WAF/IP block, not a dead key: short (24h) cooldown
+        # in the router, unlike auth. See rotation.FORBIDDEN_COOLDOWN.
+        kind = "forbidden"
     elif 400 <= s < 500:
         kind = "client"
     retry = _retry_after(resp, *ratelimit_headers) if kind == "ratelimit" else None
@@ -86,7 +111,9 @@ def _raise_for_status(resp: httpx.Response, *, ooc_statuses=(), ooc_codes=(),
 async def _request(client: httpx.AsyncClient, method: str, url: str, **kw) -> httpx.Response:
     try:
         return await client.request(method, url, **kw)
-    except (httpx.TimeoutException, httpx.NetworkError) as e:
+    except httpx.RequestError as e:
+        # RequestError covers timeouts, network, protocol and decoding
+        # failures alike: all are upstream "server" faults, never fatal.
         raise ProviderError("server", f"{type(e).__name__}: {e}") from e
 
 
@@ -113,10 +140,10 @@ async def tavily_search(client: httpx.AsyncClient, key: str, query: str, *,
     out = []
     for r in _rows(_json_dict(resp)):
         out.append({
-            "title": r.get("title"),
-            "url": r.get("url"),
+            "title": _str_or_none(r.get("title")),
+            "url": _str_or_none(r.get("url")),
             "snippet": _snippet(r.get("content")),
-            "published_date": r.get("published_date"),
+            "published_date": _str_or_none(r.get("published_date")),
             "provider": "tavily",
         })
     return out
@@ -129,9 +156,10 @@ async def tavily_extract(client: httpx.AsyncClient, key: str, urls) -> dict[str,
                           json={"urls": list(urls)})
     _raise_for_status(resp, ooc_statuses=(432, 433))
     data = _json_dict(resp)
-    failed = {f.get("url") for f in _rows(data, "failed_results")}
+    failed = {u for f in _rows(data, "failed_results")
+              if isinstance((u := f.get("url")), str)}
     return {r["url"]: (r.get("raw_content") or "") for r in _rows(data)
-            if r.get("url") and r["url"] not in failed}
+            if isinstance(r.get("url"), str) and r["url"] not in failed}
 
 
 # ------------------------------------------------------------------- Exa
@@ -173,13 +201,13 @@ async def exa_search(client: httpx.AsyncClient, key: str, query: str, *,
                                  "PAYMENT_REQUIRED", "INSUFFICIENT_CREDITS"))
     out = []
     for r in _rows(_json_dict(resp)):
-        hl = r.get("highlights") or []
-        snippet = hl[0] if hl else r.get("text")
+        hl = r.get("highlights")
+        snippet = hl[0] if isinstance(hl, list) and hl else r.get("text")
         out.append({
-            "title": r.get("title"),
-            "url": r.get("url"),
+            "title": _str_or_none(r.get("title")),
+            "url": _str_or_none(r.get("url")),
             "snippet": _snippet(snippet),
-            "published_date": r.get("publishedDate"),
+            "published_date": _str_or_none(r.get("publishedDate")),
             "provider": "exa",
         })
     return out
@@ -192,7 +220,8 @@ async def exa_extract(client: httpx.AsyncClient, key: str, urls) -> dict[str, st
     _raise_for_status(resp, ooc_statuses=(402,),
                       ooc_codes=("NO_MORE_CREDITS", "API_KEY_BUDGET_EXCEEDED",
                                  "TEAM_BUDGET_EXCEEDED", "PAYMENT_REQUIRED"))
-    return {r["url"]: (r.get("text") or "") for r in _rows(_json_dict(resp)) if r.get("url")}
+    return {r["url"]: (r.get("text") or "") for r in _rows(_json_dict(resp))
+            if isinstance(r.get("url"), str)}
 
 
 # ----------------------------------------------------------------- Brave
@@ -212,7 +241,7 @@ async def brave_search(client: httpx.AsyncClient, key: str, query: str, *,
     resp = await _request(client, "GET", url,
                           headers={"X-Subscription-Token": key, "Accept": "application/json"},
                           params=params)
-    if resp.status_code == 429 and "QUOTA_LIMITED" in resp.text:
+    if resp.status_code == 429 and "QUOTA_LIMITED" in _safe_text(resp):
         raise ProviderError("ooc", "HTTP 429 QUOTA_LIMITED")
     _raise_for_status(resp, ooc_statuses=(402,),
                       ooc_codes=("CREDIT_EXHAUSTED", "USAGE_LIMIT_EXCEEDED"),
@@ -224,13 +253,15 @@ async def brave_search(client: httpx.AsyncClient, key: str, query: str, *,
         rows = _rows(web) if isinstance(web, dict) else []
     out = []
     for r in rows:
-        desc = r.get("description") or ""
-        extra = " ".join(r.get("extra_snippets") or [])
+        desc = r.get("description") if isinstance(r.get("description"), str) else ""
+        extra_raw = r.get("extra_snippets")
+        extra = (" ".join(s for s in extra_raw if isinstance(s, str))
+                 if isinstance(extra_raw, list) else "")
         out.append({
-            "title": r.get("title"),
-            "url": r.get("url"),
+            "title": _str_or_none(r.get("title")),
+            "url": _str_or_none(r.get("url")),
             "snippet": _snippet(f"{desc} {extra}".strip()),
-            "published_date": r.get("page_age") or r.get("age"),
+            "published_date": _str_or_none(r.get("page_age") or r.get("age")),
             "provider": "brave",
         })
     return out

@@ -2,7 +2,7 @@ import httpx
 import pytest
 from conftest import mock_client
 
-from providers import ProviderError, brave_search, exa_search, tavily_search
+from providers import ProviderError, _raise_for_status, brave_search, exa_search, tavily_search
 
 
 def make(resp):
@@ -91,3 +91,58 @@ async def test_brave_web_and_quota():
     with pytest.raises(ProviderError) as ei:
         await brave_search(client, "k", "q")
     assert ei.value.kind == "ratelimit" and ei.value.retry_after == 120.0
+
+
+@pytest.mark.asyncio
+async def test_403_classifies_forbidden_not_auth():
+    client = mock_client(make(httpx.Response(403, text="cloudflare challenge")))
+    with pytest.raises(ProviderError) as ei:
+        await tavily_search(client, "k", "q")
+    assert ei.value.kind == "forbidden"
+
+
+@pytest.mark.asyncio
+async def test_undecodable_error_body_classifies_server():
+    # resp.text can raise DecodingError on corrupt/truncated bodies;
+    # _raise_for_status must still classify, not propagate.
+    class BadText(httpx.Response):
+        @property
+        def text(self):
+            raise httpx.DecodingError("bad gzip")
+
+    with pytest.raises(ProviderError) as ei:
+        _raise_for_status(BadText(500))
+    assert ei.value.kind == "server"
+
+
+@pytest.mark.asyncio
+async def test_malformed_field_types_do_not_crash():
+    # Exa: highlights of wrong type must not raise TypeError.
+    payload = {"results": [{"title": "E", "url": "https://x.dev/b", "highlights": 123}]}
+    client = mock_client(make(httpx.Response(200, json=payload)))
+    out = await exa_search(client, "k", "q")
+    assert out[0]["snippet"] == ""  # type-guarded, falls back to text (absent)
+    # Brave: non-str extra_snippets entries / non-list values must not crash.
+    payload = {"web": {"results": [{"title": "B", "url": "https://x.dev/c",
+                                     "description": "d", "extra_snippets": [1, 2]}]}}
+    client = mock_client(make(httpx.Response(200, json=payload)))
+    out = await brave_search(client, "k", "q")
+    assert out[0]["snippet"] == "d"
+
+
+@pytest.mark.asyncio
+async def test_retry_after_http_date_parsed():
+    import datetime as _dt
+    import email.utils as _eu
+
+    from providers import _retry_after
+
+    class R:
+        def __init__(self, v):
+            self.headers = {"Retry-After": v}
+
+    future = _eu.format_datetime(_dt.datetime.now(_dt.UTC) + _dt.timedelta(seconds=120))
+    v = _retry_after(R(future), "Retry-After")
+    assert v is not None and 0 < v <= 120
+    assert _retry_after(R("120"), "Retry-After") == 120.0
+    assert _retry_after(R("not-a-date"), "Retry-After") is None

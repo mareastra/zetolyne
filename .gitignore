@@ -8,15 +8,24 @@ venv/
 .mypy_cache/
 .ruff_cache/
 
+# uv dev-env lock (requirements.lock is the canonical runtime lock)
+uv.lock
+
+# mise local overrides (see mise.toml) — may carry personal env tweaks
+.mise.local.toml
+
 # Runtime state (never commit runtimes/secrets)
+# NOTE: [Ll][Oo][Gg]-style classes keep these matching on case-sensitive
+# filesystems (Linux/CI) too; gitignore itself has no case-fold option and
+# core.ignorecase is not repo-tracked config.
 state.json
 state.json.tmp
 .state-*.tmp
-*.db
-*.sqlite*
+*.[Dd][Bb]
+*.[Ss][Qq][Ll][Ii][Tt][Ee]*
 credentials.json
 id_rsa*
-*.log
+*.[Ll][Oo][Gg]
 .coverage
 htmlcov/
 build/
@@ -26,8 +35,8 @@ dist/
 .env
 .env.*
 !.env.example
-*.pem
-*.key
+*.[Pp][Ee][Mm]
+*.[Kk][Ee][Yy]
 
 # Editors / OS
 .vscode/

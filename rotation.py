@@ -4,6 +4,7 @@ State persists to a JSON file (cooldowns + counters only; keys themselves are
 never written — only a sha256-prefix fingerprint). Missing/corrupt state = fresh.
 """
 
+import asyncio
 import hashlib
 import json
 import math
@@ -16,9 +17,12 @@ import urllib.parse
 from providers import ProviderError
 
 OOC_COOLDOWN = 24 * 3600
+FORBIDDEN_COOLDOWN = 24 * 3600  # 403: usually transient WAF/IP block, not a dead key
 AUTH_COOLDOWN = 30 * 24 * 3600  # ~permanent; clearing needs state reset or cooldown expiry
 RATELIMIT_BASE = 60.0
 RATELIMIT_CAP = 3600.0
+CACHE_MAX_ENTRIES = 1000
+SAVE_MIN_INTERVAL = 10.0  # debounce: persist state at most this often (seconds)
 
 
 def fingerprint(provider: str, key: str) -> str:
@@ -26,7 +30,12 @@ def fingerprint(provider: str, key: str) -> str:
     return f"{provider}:{hashlib.sha256(key.encode()).hexdigest()[:12]}"
 
 
-def parse_keys(raw: str | None) -> list[str]:
+def parse_key(raw: str | None) -> list[str]:
+    """Parse the single API key for one provider from an env value.
+
+    Returns [] when unset/blank, [key] for a normal value. Comma/newline-
+    separated multiples are returned whole so Router can reject >1 strictly
+    (one key per provider is the supported deployment)."""
     if not raw:
         return []
     seen: set[str] = set()
@@ -94,6 +103,13 @@ class Router:
     def __init__(self, providers_keys: dict[str, list[str]], *, order=None,
                  cache_ttl=600, state_file=None, clock=time.time):
         self.clock = clock
+        # One key per provider, strictly: extras are a misconfiguration
+        # (and look like credit-pool abuse), so fail fast rather than pool them.
+        multi = {p: len(ks) for p, ks in providers_keys.items() if len(ks) > 1}
+        if multi:
+            raise ValueError(
+                f"zetolyne: at most one API key per provider supported; got {multi}"
+            )
         self.order = [p for p in (order or list(providers_keys)) if providers_keys.get(p)]
         self.keys: dict[str, list[str]] = {p: providers_keys[p] for p in self.order}
         self.key_cursor = {p: 0 for p in self.order}
@@ -102,6 +118,7 @@ class Router:
         self.state_file = state_file
         self._cache: dict[str, tuple[float, list]] = {}
         self._save_lock = threading.Lock()
+        self._last_save: float | None = None  # clock() of last successful save
         # (provider, key_index) -> KeyState, keyed also by fingerprint on disk
         self.states: dict[tuple[str, int], KeyState] = {}
         for p in self.order:
@@ -162,6 +179,17 @@ class Router:
                         os.unlink(tmp)
                     except OSError:
                         pass
+            self._last_save = self.clock()  # debounce stamp (even on failure: no retry storm)
+
+    async def _save_async(self) -> None:
+            """Debounced save without blocking the event loop on disk I/O."""
+            if self._last_save is not None and self.clock() - self._last_save < SAVE_MIN_INTERVAL:
+                return
+            await asyncio.to_thread(self._save)  # _save re-checks nothing; stamp set inside
+
+    def _save_now(self) -> None:
+            """Unconditional save (shutdown / tests)."""
+            self._save()
 
     # ------------------------------------------------------------- helpers
     def _ordered_providers(self) -> list[str]:
@@ -195,6 +223,8 @@ class Router:
         st.last_error = kind
         if kind == "auth":
             st.disabled_until = self.clock() + AUTH_COOLDOWN
+        elif kind == "forbidden":
+            st.disabled_until = self.clock() + FORBIDDEN_COOLDOWN
         elif kind == "ooc":
             st.disabled_until = self.clock() + OOC_COOLDOWN
         elif kind == "ratelimit":
@@ -250,7 +280,7 @@ class Router:
             if not available:
                 attempts.append({"provider": provider, "error": "all keys cooling down / disabled"})
                 continue
-            # Try each available key at most once for this provider.
+            # Try the provider's single key at most once.
             for _ in range(len(available)):
                 idx = self._next_key(provider, available)
                 key = self.keys[provider][idx]
@@ -260,34 +290,33 @@ class Router:
                 except ProviderError as e:
                     self._record(provider, idx, e.kind, e.retry_after)
                     attempts.append({"provider": provider, "error": f"{e.kind}: {e.message}"})
-                    if e.kind == "client":
-                        self._save()
-                        raise  # bad request: retrying elsewhere can't help
-                    if e.kind in ("auth", "ooc", "ratelimit"):
-                        available = self._available_keys(provider)
-                        if not available:
-                            break
-                        continue
-                    break  # server: next provider
+                    # Every kind (incl. client 400s, whose trigger may be
+                    # provider-specific parameter mapping) falls through to
+                    # the next provider; surfaced only if all providers fail.
+                    break
                 self._record(provider, idx)
-                self._save()
+                await self._save_async()
                 if self.cache_ttl > 0:
                     now2 = self.clock()
                     for k in [k for k, (exp, _) in self._cache.items() if exp <= now2]:
                         del self._cache[k]
                     self._cache[cache_key] = (now2 + self.cache_ttl, results)
+                    # Hard cap: evict earliest-expiring entries first.
+                    while len(self._cache) > CACHE_MAX_ENTRIES:
+                        oldest = min(self._cache, key=lambda k: self._cache[k][0])
+                        del self._cache[oldest]
                 return results, {"cached": False, "attempts": attempts}
             # provider exhausted for this request -> next provider
-        self._save()
+        await self._save_async()
         raise SearchAllFailed(attempts)
 
     async def fetch(self, client, urls, *, extract_funcs):
         """Fetch/extract pages via extract providers in rotation order.
 
-        Only http(s) URL strings are accepted (max 10). Success is recorded
-        only when the provider actually returns pages. Returns
-        (pages, missing, attempts).
-        """
+        `urls` may exceed 10 entries: the first 10 valid http(s) URLs are
+        fetched and the rest reported in `missing`. Success is recorded only
+        when the provider actually returns pages. Returns (pages, missing,
+        attempts)."""
         def _ok(u):
             if not isinstance(u, str):
                 return False
@@ -299,7 +328,9 @@ class Router:
 
         out: dict[str, str] = {}
         attempts: list[dict] = []
-        remaining = [u for u in list(urls)[:10] if _ok(u)]
+        valid = [u for u in urls if _ok(u)]
+        remaining = valid[:10]
+        dropped = valid[10:] + [u for u in urls if not _ok(u)]
         for provider in self._ordered_providers():
             if not remaining:
                 break
@@ -322,5 +353,5 @@ class Router:
                 remaining = [u for u in remaining if u not in out]
             else:
                 attempts.append({"provider": provider, "error": "empty response"})
-        self._save()
-        return out, remaining, attempts
+        await self._save_async()
+        return out, dropped + remaining, attempts

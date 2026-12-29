@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+# zetolyne dev tool pins. Local operator overrides belong in
+# .mise.local.toml (gitignored). Python deps themselves live in
+# requirements.txt / pyproject.toml (pinned); use `mise run test` /
+# `mise run lint` (uv-managed venv) rather than a system python.
+# NOTE: tasks pin `--python 3.15` explicitly — bare `uv run` otherwise
+# picks a uv-managed 3.12 instead of mise's python (requires-python >=3.11
+# is satisfied by either), which would diverge from CI/Containerfile (3.15).
+[tools]
+python = "3.15"
+uv = "latest"
+
+[tasks.test]
+description = "Run the test suite in a uv-managed venv (Python 3.15)"
+run = "uv run --python 3.15 --extra dev python -m pytest tests -q"
+
+[tasks.lint]
+description = "Ruff check (Python 3.15 venv)"
+run = "uv run --python 3.15 --extra dev ruff check main.py providers.py rotation.py tests"

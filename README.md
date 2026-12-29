@@ -1,7 +1,7 @@
 # zetolyne
 
-Round-robin search gateway for AI agents. Pools Tavily, Exa and Brave keys,
-rotates across providers, skips rate-limited or exhausted keys.
+Round-robin search gateway for AI agents. Rotates across Tavily, Exa and
+Brave (one key each), skipping rate-limited or exhausted providers.
 
 `POST /mcp` (tools: `web_search`, `web_fetch`, `search_status`) ·
 `POST /v1/search` · `POST /external-search` (Open WebUI) · `GET /healthz`.
@@ -16,18 +16,18 @@ rotates across providers, skips rate-limited or exhausted keys.
 Keys via podman secrets (never `-e` on the command line):
 
 ```bash
-podman secret create zetolyne_tavily_api_keys - <<< "$TAVILY_API_KEYS"
-podman secret create zetolyne_exa_api_keys    - <<< "$EXA_API_KEYS"
-podman secret create zetolyne_brave_api_keys  - <<< "$BRAVE_API_KEYS"
+podman secret create zetolyne_tavily_api_key - <<< "$TAVILY_API_KEY"
+podman secret create zetolyne_exa_api_key    - <<< "$EXA_API_KEY"
+podman secret create zetolyne_brave_api_key  - <<< "$BRAVE_API_KEY"
 ```
 
 Temporary (foreground):
 
 ```bash
 podman run --rm -p 8080:8080 -v zetolyne-data:/data \
-  --secret zetolyne_tavily_api_keys,type=env,target=TAVILY_API_KEYS \
-  --secret zetolyne_exa_api_keys,type=env,target=EXA_API_KEYS \
-  --secret zetolyne_brave_api_keys,type=env,target=BRAVE_API_KEYS \
+  --secret zetolyne_tavily_api_key,type=env,target=TAVILY_API_KEY \
+  --secret zetolyne_exa_api_key,type=env,target=EXA_API_KEY \
+  --secret zetolyne_brave_api_key,type=env,target=BRAVE_API_KEY \
   ghcr.io/mareastra/zetolyne:latest
 ```
 
@@ -43,9 +43,9 @@ systemctl --user enable --now zetolyne.service
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TAVILY_API_KEYS` | — | Tavily keys, comma-separated |
-| `EXA_API_KEYS` | — | Exa keys, comma-separated |
-| `BRAVE_API_KEYS` | — | Brave keys, comma-separated |
+| `TAVILY_API_KEY` | — | Tavily key (exactly one; multiple keys per provider are rejected at startup) |
+| `EXA_API_KEY` | — | Exa key (exactly one) |
+| `BRAVE_API_KEY` | — | Brave key (exactly one) |
 | `SEARCH_PROVIDERS` | `tavily,brave,exa` | Provider rotation order; keyless providers skipped; unknown names fail fast at startup |
 | `HOST` | `0.0.0.0` | Listen address |
 | `PORT` | `8080` | Listen port |
@@ -55,6 +55,8 @@ systemctl --user enable --now zetolyne.service
 Invalid `PORT`/`CACHE_TTL_SECONDS` values fail fast at startup with a clear
 error. `GET /health` is an alias of `/healthz`.
 
-MPL-2.0.
+## License
+
+Licensed under the Mozilla Public License 2.0 — see [LICENSE](LICENSE).
 
 Vibecoded with love.

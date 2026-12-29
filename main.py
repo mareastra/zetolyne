@@ -5,11 +5,14 @@ OpenWebUI external-search (/external-search), /healthz.
 No auth — deploy only on a trusted network.
 
 Env:
-  TAVILY_API_KEYS / EXA_API_KEYS / BRAVE_API_KEYS   comma-separated keys
-  SEARCH_PROVIDERS   order, default: tavily,brave,exa (keyless ones skipped)
+  TAVILY_API_KEY / EXA_API_KEY / BRAVE_API_KEY   one key per provider (strict)
+  SEARCH_PROVIDERS   order, default: tavily,brave,exa (keyless ones skipped;
+                     startup fails if none of them has a key)
   PORT (8080), HOST (0.0.0.0), CACHE_TTL_SECONDS (600), STATE_FILE (/data/state.json)
 """
 
+import atexit
+import json
 import os
 
 import httpx
@@ -20,7 +23,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from providers import EXTRACT_FUNCS, ProviderError
-from rotation import Router, SearchAllFailed, parse_keys
+from rotation import Router, SearchAllFailed, parse_key
 
 
 def _env_int(name: str, default: int) -> int:
@@ -39,9 +42,9 @@ if not (1 <= PORT <= 65535):
     raise SystemExit(f"zetolyne: PORT out of range: {PORT}")
 
 _provider_keys = {
-    "tavily": parse_keys(os.environ.get("TAVILY_API_KEYS")),
-    "exa": parse_keys(os.environ.get("EXA_API_KEYS")),
-    "brave": parse_keys(os.environ.get("BRAVE_API_KEYS")),
+    "tavily": parse_key(os.environ.get("TAVILY_API_KEY")),
+    "exa": parse_key(os.environ.get("EXA_API_KEY")),
+    "brave": parse_key(os.environ.get("BRAVE_API_KEY")),
 }
 _order_raw = [
     p.strip().lower()
@@ -66,7 +69,19 @@ router = Router(
 # follow_redirects off: never let a provider redirect us (with credentials) elsewhere.
 http_client = httpx.AsyncClient(timeout=20.0, follow_redirects=False)
 
+# Fail fast: a keyless zetolyne can never succeed; don't pretend to be healthy.
+if not router.order:
+    raise SystemExit(
+        "zetolyne: no provider keys configured "
+        "(set TAVILY_API_KEY, EXA_API_KEY and/or BRAVE_API_KEY)"
+    )
+_ = atexit.register(router._save_now)  # flush debounced state on graceful exit
+
 mcp = MCPServer("zetolyne")
+
+
+MAX_BODY_BYTES = 64 * 1024
+MAX_QUERY_CHARS = 4096
 
 
 def _norm_topic(t: str) -> str:
@@ -78,9 +93,12 @@ def _norm_time_range(tr: str | None) -> str | None:
 
 
 def _clamp_count(n: object, default: int = 5) -> int:
+    if isinstance(n, bool):  # True/False are ints in Python; never counts
+        return default
     try:
         return max(1, min(20, int(n)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: int(float("inf")) (JSON 1e999) must not 500 the request
         return default
 
 
@@ -130,8 +148,17 @@ async def healthz(request: Request) -> JSONResponse:
 
 
 async def _json_body(request: Request) -> dict | None:
+    # Stream the body with a hard byte cap (chunked requests carry no
+    # Content-Length, so a header check alone would be bypassable).
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_BODY_BYTES:
+            return None
+        chunks.append(chunk)
     try:
-        body = await request.json()
+        body = json.loads(b"".join(chunks))
     except Exception:
         return None
     return body if isinstance(body, dict) else None
@@ -142,6 +169,8 @@ async def v1_search(request: Request) -> JSONResponse:
     body = await _json_body(request)
     if body is None or not isinstance(body.get("query"), str) or not body.get("query"):
         return JSONResponse({"error": "query is required"}, status_code=400)
+    if len(body["query"]) > MAX_QUERY_CHARS:
+        return JSONResponse({"error": "query too long"}, status_code=400)
     try:
         results, meta = await do_search(body["query"], body.get("max_results", 5),
                                         body.get("topic", "general"), body.get("time_range"))
@@ -150,7 +179,7 @@ async def v1_search(request: Request) -> JSONResponse:
             {"error": "all providers failed", "attempts": e.attempts}, status_code=502
         )
     except ProviderError as e:
-        return JSONResponse({"error": f"{e.kind}: {e.message}"}, status_code=400)
+        return JSONResponse({"error": f"{e.kind}: {e.message}"}, status_code=502)
     return JSONResponse(
         {"results": results, "cached": meta["cached"], "attempts": meta["attempts"]}
     )
@@ -163,7 +192,10 @@ async def external_search(request: Request) -> JSONResponse:
         body = await _json_body(request)
         if body is None:
             return JSONResponse([])
-        results, _ = await do_search(str(body.get("query") or ""), body.get("count", 5))
+        q = str(body.get("query") or "")
+        if len(q) > MAX_QUERY_CHARS:
+            return JSONResponse([])
+        results, _ = await do_search(q, body.get("count", 5))
         return JSONResponse([
             {"link": r["url"], "title": r.get("title"), "snippet": r.get("snippet")}
             for r in results if r.get("url")

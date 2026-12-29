@@ -12,10 +12,10 @@ Environment=SEARCH_PROVIDERS=tavily,brave,exa
 Environment=CACHE_TTL_SECONDS=600
 Environment=STATE_FILE=/data/state.json
 # Provide keys via podman secrets, e.g.:
-#   podman secret create zetolyne_tavily_api_keys - <<< "$TAVILY_API_KEYS"
-Secret=zetolyne_tavily_api_keys,type=env,target=TAVILY_API_KEYS
-Secret=zetolyne_exa_api_keys,type=env,target=EXA_API_KEYS
-Secret=zetolyne_brave_api_keys,type=env,target=BRAVE_API_KEYS
+#   podman secret create zetolyne_tavily_api_key - <<< "$TAVILY_API_KEY"
+Secret=zetolyne_tavily_api_key,type=env,target=TAVILY_API_KEY
+Secret=zetolyne_exa_api_key,type=env,target=EXA_API_KEY
+Secret=zetolyne_brave_api_key,type=env,target=BRAVE_API_KEY
 
 [Service]
 Restart=on-failure

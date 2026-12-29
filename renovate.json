@@ -4,7 +4,7 @@
   "enabledManagers": ["pip_requirements", "pep621", "dockerfile", "github-actions"],
   "branchPrefix": "renovate-ops/",
   "automerge": false,
-  "pinDigests": false,
+  "pinDigests": true,
   "separateMajorMinor": true,
   "prConcurrentLimit": 3,
   "timezone": "Etc/UTC",

@@ -8,11 +8,12 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       # SHA-pinned actions (tag in comment for human/Renovate bumps)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -26,6 +27,9 @@ jobs:
   image:
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: redhat-actions/podman-login@7719287bc958425c28c9137c5c95a2c13dae854b # v2
@@ -44,8 +48,9 @@ jobs:
           fi
           buildah bud -t "$IMAGE:$TAG" -f Containerfile .
           # Smoke-test on PRs only: a broken Containerfile/import must fail CI.
+          # A dummy key is required: main fails fast with no provider keys.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            podman run --rm "$IMAGE:$TAG" python -c "import main, providers, rotation; print('smoke-ok')"
+            podman run --rm -e TAVILY_API_KEY=smoke "$IMAGE:$TAG" python -c "import main, providers, rotation; print('smoke-ok')"
           fi
       - name: Push image + latest (buildah)
         if: github.event_name != 'pull_request'
