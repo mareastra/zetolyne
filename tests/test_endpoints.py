@@ -1,3 +1,4 @@
+import json
 import os
 
 os.environ.setdefault("TAVILY_API_KEY", "test-tavily-key")
@@ -114,3 +115,105 @@ def test_v1_search_rejects_chunked_oversize_body(client):
     r = client.post("/v1/search", content=gen(),
                     headers={"Content-Type": "application/json"})
     assert r.status_code == 400
+
+
+def _call_mcp_tool(client, name, arguments, call_id=10):
+    r = client.post("/mcp", json={"jsonrpc": "2.0", "id": call_id, "method": "tools/call",
+                                  "params": {"name": name, "arguments": arguments}},
+                    headers={"Accept": "application/json, text/event-stream"})
+    assert r.status_code == 200
+    result = r.json()["result"]
+    if isinstance(result.get("structuredContent"), dict):
+        return result["structuredContent"]
+    return json.loads(result["content"][0]["text"])
+
+
+def test_mcp_web_search_rejects_empty_query(client, monkeypatch):
+    calls = []
+
+    async def spy_search(*a, **k):
+        calls.append((a, k))
+        return [], {"cached": False, "attempts": []}
+
+    monkeypatch.setattr(app_main.router, "search", spy_search)
+    for query in ("", "   "):
+        assert _call_mcp_tool(client, "web_search", {"query": query}) == {
+            "error": "query is required"}
+    assert calls == []  # provider not called
+
+
+def test_mcp_web_search_rejects_oversize_query(client, monkeypatch):
+    calls = []
+
+    async def spy_search(*a, **k):
+        calls.append((a, k))
+        return [{"url": "https://a.dev/1"}], {"cached": False, "attempts": []}
+
+    monkeypatch.setattr(app_main.router, "search", spy_search)
+    assert _call_mcp_tool(client, "web_search", {"query": "x" * 4097}) == {
+        "error": "query too long"}
+    assert calls == []  # provider not called
+    # Exactly at the cap is still allowed through to the provider.
+    assert _call_mcp_tool(client, "web_search", {"query": "x" * 4096})["results"] == [
+        {"url": "https://a.dev/1"}]
+    assert len(calls) == 1
+
+
+def test_mcp_web_search_valid(client):
+    out = _call_mcp_tool(client, "web_search", {"query": "hello", "max_results": 2})
+    assert out["results"][0]["url"] == "https://a.dev/1"
+
+
+@pytest.mark.parametrize("urls,error", [
+    ([], "urls are required"),
+    ([""], "url is required"),
+    (["   "], "url is required"),
+    ([f"https://ok.dev/{i}" for i in range(11)], "too many urls"),
+    (["https://a.dev/" + "x" * 4083], "url too long"),  # exactly 4097 chars (14-char prefix)
+])
+def test_mcp_web_fetch_rejects_invalid_urls(client, monkeypatch, urls, error):
+    calls = []
+
+    async def spy_fetch(*a, **k):
+        calls.append((a, k))
+        return {}, [], []
+
+    monkeypatch.setattr(app_main.router, "fetch", spy_fetch)
+    assert _call_mcp_tool(client, "web_fetch", {"urls": urls}) == {"error": error}
+    assert calls == []  # provider not called
+
+
+def test_mcp_web_fetch_valid(client, monkeypatch):
+    calls = []
+
+    async def spy_fetch(*a, **k):
+        calls.append((a, k))
+        return {"https://a.dev/1": "page text"}, [], []
+
+    monkeypatch.setattr(app_main.router, "fetch", spy_fetch)
+    assert _call_mcp_tool(client, "web_fetch", {"urls": ["https://a.dev/1"]}) == {
+        "pages": {"https://a.dev/1": "page text"}, "missing": [], "attempts": []}
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("urls", [
+    [f"https://ok.dev/{i}" for i in range(10)],  # exactly MAX_FETCH_URLS
+    ["https://a.dev/" + "x" * 4082],  # exactly 4096 chars (14-char prefix + 4082)
+])
+def test_mcp_web_fetch_boundaries_accepted(client, monkeypatch, urls):
+    calls = []
+
+    async def spy_fetch(*a, **k):
+        calls.append((a, k))
+        return {u: "page text" for u in a[1]}, [], []
+
+    monkeypatch.setattr(app_main.router, "fetch", spy_fetch)
+    assert _call_mcp_tool(client, "web_fetch", {"urls": urls}) == {
+        "pages": {u: "page text" for u in urls}, "missing": [], "attempts": []}
+    assert len(calls) == 1
+
+
+def test_v1_search_rejects_whitespace_query(client):
+    # do_search now rejects whitespace too; the REST handler must 400, not 500.
+    r = client.post("/v1/search", json={"query": "   "})
+    assert r.status_code == 400 and r.json() == {"error": "query is required"}

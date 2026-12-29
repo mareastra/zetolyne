@@ -82,6 +82,11 @@ mcp = MCPServer("zetolyne")
 
 MAX_BODY_BYTES = 64 * 1024
 MAX_QUERY_CHARS = 4096
+# Router.fetch already caps extraction at 10 valid URLs of <=4096 chars each
+# (softly, reporting extras in `missing`); the MCP fetch cap mirrors that
+# hard instead of sending an unbounded list to paid extract providers.
+MAX_FETCH_URLS = 10
+MAX_URL_CHARS = 4096
 
 
 def _norm_topic(t: str) -> str:
@@ -105,8 +110,25 @@ def _clamp_count(n: object, default: int = 5) -> int:
 async def do_search(
     query: str, max_results: int = 5, topic: str = "general", time_range: str | None = None
 ):
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("query is required")
+    if len(query) > MAX_QUERY_CHARS:
+        raise ValueError("query too long")
     return await router.search(http_client, query, max_results=_clamp_count(max_results),
                                topic=_norm_topic(topic), time_range=_norm_time_range(time_range))
+
+
+async def do_fetch(urls):
+    if not isinstance(urls, list) or not urls:
+        raise ValueError("urls are required")
+    if len(urls) > MAX_FETCH_URLS:
+        raise ValueError("too many urls")
+    for u in urls:
+        if not isinstance(u, str) or not u.strip():
+            raise ValueError("url is required")
+        if len(u) > MAX_URL_CHARS:
+            raise ValueError("url too long")
+    return await router.fetch(http_client, urls, extract_funcs=EXTRACT_FUNCS)
 
 
 # ------------------------------------------------------------------- tools
@@ -118,6 +140,8 @@ async def web_search(query: str, max_results: int = 5, topic: str = "general",
     skipping keys that are rate-limited or out of credits."""
     try:
         results, meta = await do_search(query, max_results, topic, time_range)
+    except ValueError as e:
+        return {"error": str(e)}
     except SearchAllFailed as e:
         return {"error": "all providers failed", "attempts": e.attempts}
     except ProviderError as e:
@@ -128,7 +152,10 @@ async def web_search(query: str, max_results: int = 5, topic: str = "general",
 @mcp.tool()
 async def web_fetch(urls: list[str]) -> dict:
     """Fetch and extract page text for up to 10 URLs (Tavily, then Exa)."""
-    pages, missing, attempts = await router.fetch(http_client, urls, extract_funcs=EXTRACT_FUNCS)
+    try:
+        pages, missing, attempts = await do_fetch(urls)
+    except ValueError as e:
+        return {"error": str(e)}
     return {"pages": pages, "missing": missing, "attempts": attempts}
 
 
@@ -174,6 +201,10 @@ async def v1_search(request: Request) -> JSONResponse:
     try:
         results, meta = await do_search(body["query"], body.get("max_results", 5),
                                         body.get("topic", "general"), body.get("time_range"))
+    except ValueError as e:
+        # Reachable only for inputs the pre-checks above miss (e.g. whitespace
+        # query); keep the REST 400 shape instead of a 500.
+        return JSONResponse({"error": str(e)}, status_code=400)
     except SearchAllFailed as e:
         return JSONResponse(
             {"error": "all providers failed", "attempts": e.attempts}, status_code=502
